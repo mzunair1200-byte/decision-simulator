@@ -5,7 +5,7 @@ from typing import List, Optional
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field as PField, ValidationError, field_validator
-from groq import Groq
+from groq import Groq, NotFoundError, BadRequestError
 from dotenv import load_dotenv
 from sqlmodel import Field, SQLModel, create_engine, Session, select
 
@@ -148,6 +148,43 @@ OUTPUT: return ONLY one JSON object, no markdown, no commentary, exactly these k
 
 MAX_ATTEMPTS = 3
 
+# Models are tried in order. Set GROQ_MODEL in Vercel to pick your own first choice;
+# if Groq retires a model (404 / "decommissioned"), we silently move to the next one.
+MODEL_CANDIDATES = [
+    m for m in [
+        os.environ.get("GROQ_MODEL"),
+        "openai/gpt-oss-120b",
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+    ] if m
+]
+_working_model: Optional[str] = None  # remembered between calls while the instance is warm
+
+
+def call_model(messages: list, temperature: float):
+    """Call Groq, falling through the candidate list if a model is gone/unsupported."""
+    global _working_model
+    order = ([_working_model] if _working_model else []) + [m for m in MODEL_CANDIDATES if m != _working_model]
+    last_exc = None
+    for model in order:
+        try:
+            completion = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                response_format={"type": "json_object"},
+                temperature=temperature,
+                max_tokens=1500,
+            )
+            _working_model = model
+            return completion
+        except (NotFoundError, BadRequestError) as e:
+            # model retired, renamed or doesn't support JSON mode -> try the next one
+            print(f"Model {model} unusable: {str(e)[:200]}")
+            if model == _working_model:
+                _working_model = None
+            last_exc = e
+    raise last_exc or RuntimeError("No Groq model available")
+
 
 def extract_json(raw: str) -> dict:
     """Parse model output; tolerate stray ```json fences or text around the object."""
@@ -170,13 +207,7 @@ def run_analysis(user_prompt: str) -> AIAnalysis:
     ]
     last_error = "unknown"
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        completion = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=messages,
-            response_format={"type": "json_object"},
-            temperature=0.4 if attempt == 1 else 0.2,
-            max_tokens=1500,
-        )
+        completion = call_model(messages, 0.4 if attempt == 1 else 0.2)
         raw = completion.choices[0].message.content
         try:
             return AIAnalysis.model_validate(extract_json(raw))
@@ -203,7 +234,8 @@ def hello():
     return {
         "status": "online",
         "database": "connected" if "postgresql" in DATABASE_URL else "sqlite",
-        "ai_ready": client is not None
+        "ai_ready": client is not None,
+        "model": _working_model or (MODEL_CANDIDATES[0] if MODEL_CANDIDATES else None)
     }
 
 @app.post("/api/predict")
