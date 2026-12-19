@@ -18,8 +18,13 @@ DATABASE_URL = os.environ.get("POSTGRES_URL")
 if not DATABASE_URL:
     print("WARNING: POSTGRES_URL not found, falling back to SQLite")
     DATABASE_URL = "sqlite:///./database.db"
-elif DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+else:
+    # Name the driver explicitly. A bare "postgresql://" lets newer SQLAlchemy pick
+    # psycopg v3, which isn't installed here (we ship psycopg2-binary) and crashes on import.
+    for prefix in ("postgres://", "postgresql://"):
+        if DATABASE_URL.startswith(prefix):
+            DATABASE_URL = "postgresql+psycopg2://" + DATABASE_URL[len(prefix):]
+            break
 
 # Create engine with a shorter timeout for serverless
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
@@ -233,7 +238,7 @@ def run_analysis(user_prompt: str) -> AIAnalysis:
 def hello():
     return {
         "status": "online",
-        "database": "connected" if "postgresql" in DATABASE_URL else "sqlite",
+        "database": "postgres" if DATABASE_URL.startswith("postgresql") else "sqlite",
         "ai_ready": client is not None,
         "model": _working_model or (MODEL_CANDIDATES[0] if MODEL_CANDIDATES else None)
     }
