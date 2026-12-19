@@ -1,48 +1,84 @@
 "use client";
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
+import dynamic from "next/dynamic";
 import { motion, AnimatePresence } from "framer-motion";
-import { Trash2, Share2, LogOut, BrainCircuit, History, AlertTriangle } from "lucide-react";
+import {
+  Trash2, Share2, LogOut, BrainCircuit, History, Target, Zap, Check, AlertCircle, Sparkles,
+} from "lucide-react";
+import TiltCard from "@/components/TiltCard";
 
-// 1. Define the Types
+// three.js touches `window`, so only load it in the browser
+const Scene3D = dynamic(() => import("@/components/Scene3D"), { ssr: false });
+
+// ---------- Types ----------
+interface RiskFactor {
+  name: string;
+  impact: number;
+}
+
 interface SimulationResult {
   risk_percentage: number;
+  confidence?: number | null;
+  verdict?: string;
+  summary?: string;
   worst_case: string;
   likely_case: string;
   healthy_outcome: string;
+  risk_factors?: RiskFactor[];
   suggestions: string[];
 }
 
 interface HistoryItem extends SimulationResult {
   id: number;
   prompt: string;
-  username: string;
   timestamp: string;
 }
 
+// ---------- Helpers ----------
+const riskTone = (r: number) =>
+  r > 60
+    ? { text: "text-rose-400", hex: "#fb7185", label: "High risk" }
+    : r > 35
+      ? { text: "text-amber-300", hex: "#fcd34d", label: "Moderate risk" }
+      : { text: "text-emerald-400", hex: "#34d399", label: "Low risk" };
+
+const glass = "bg-white/[0.04] backdrop-blur-xl border border-white/10 shadow-[0_8px_40px_rgba(0,0,0,0.35)]";
+
 export default function Home() {
-  // 2. All State Variables
   const [user, setUser] = useState<string | null>(null);
-  const [emailInput, setEmailInput] = useState("");
+  const [nameInput, setNameInput] = useState("");
   const [prompt, setPrompt] = useState("");
+  const [askedPrompt, setAskedPrompt] = useState(""); // the prompt the current result belongs to
   const [result, setResult] = useState<SimulationResult | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const [history, setHistory] = useState<HistoryItem[]>([]);
 
-  // 3. Authentication & Initialization Logic
-  useEffect(() => {
-    const savedUser = localStorage.getItem("decision_user");
-    if (savedUser) setUser(savedUser);
+  const fetchHistory = useCallback(async (name: string) => {
+    try {
+      const res = await fetch(`/api/history/${encodeURIComponent(name)}`);
+      if (res.ok) setHistory(await res.json());
+    } catch (e) {
+      console.error("Error fetching history:", e);
+    }
   }, []);
 
   useEffect(() => {
-    if (user) fetchHistory();
-  }, [user]);
+    const saved = localStorage.getItem("decision_user");
+    if (saved) setUser(saved);
+  }, []);
+
+  useEffect(() => {
+    if (user) fetchHistory(user);
+  }, [user, fetchHistory]);
 
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!emailInput.trim()) return;
-    localStorage.setItem("decision_user", emailInput);
-    setUser(emailInput);
+    const name = nameInput.trim();
+    if (!name) return;
+    localStorage.setItem("decision_user", name);
+    setUser(name);
   };
 
   const logout = () => {
@@ -50,217 +86,294 @@ export default function Home() {
     setUser(null);
     setHistory([]);
     setResult(null);
-  };
-
-  // 4. API Interaction Logic
-  const fetchHistory = async () => {
-    if (!user) return;
-    try {
-      const res = await fetch(`/api/history/${user}`);
-      if (res.ok) {
-        const data = await res.json();
-        setHistory(data);
-      }
-    } catch (error) {
-      console.error("Error fetching history:", error);
-    }
+    setError(null);
   };
 
   const analyzeDecision = async () => {
-    if (!prompt.trim() || !user) return;
+    if (!prompt.trim() || !user || loading) return;
     setLoading(true);
+    setError(null);
     try {
-      const response = await fetch("/api/predict", {
+      const res = await fetch("/api/predict", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt, username: user }),
       });
-      if (!response.ok) throw new Error("Analysis failed");
-      const data = await response.json();
-      setResult(data);
-      fetchHistory(); 
-    } catch (error) {
-      alert("Error: Backend is not responding.");
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        // FastAPI validation errors come back as a list, ours as a string
+        const detail = typeof body?.detail === "string" ? body.detail : "Please describe your decision in a bit more detail.";
+        throw new Error(res.status === 422 ? detail : body?.detail || "Analysis failed");
+      }
+      setResult(await res.json());
+      setAskedPrompt(prompt);
+      fetchHistory(user);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Backend is not responding.");
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
-  const copyToClipboard = () => {
+  const copyToClipboard = async () => {
     if (!result) return;
-    const text = `🚀 Decision Analysis: ${prompt}\n\nRisk Level: ${result.risk_percentage}%\n\nWorst Case: ${result.worst_case}\nLikely Case: ${result.likely_case}\nHealthy Outcome: ${result.healthy_outcome}\n\nGenerated by StrategyEngine AI`;
-    navigator.clipboard.writeText(text);
-    alert("Analysis copied to clipboard!");
+    const text =
+      `🚀 Decision Analysis: ${askedPrompt}\n\nRisk Level: ${result.risk_percentage}%` +
+      (result.verdict ? ` — ${result.verdict}` : "") +
+      `\n\nWorst Case: ${result.worst_case}\nLikely Case: ${result.likely_case}\nHealthy Outcome: ${result.healthy_outcome}` +
+      `\n\nNext steps:\n${result.suggestions.map((s, i) => `${i + 1}. ${s}`).join("\n")}` +
+      `\n\nGenerated by StrategyEngine AI`;
+    await navigator.clipboard.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
   };
 
-  const deleteItem = (id: number) => {
-      setHistory(history.filter(item => item.id !== id));
+  // Only removes it from this screen (the backend has no delete endpoint yet)
+  const deleteItem = (id: number) => setHistory((h) => h.filter((item) => item.id !== id));
+
+  const openHistory = (h: HistoryItem) => {
+    setResult(h);
+    setAskedPrompt(h.prompt);
+    window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  // 5. Render Login UI
+  const sceneRisk = result ? result.risk_percentage : null;
+
+  // ---------- Login ----------
   if (!user) {
     return (
-      <div className="flex items-center justify-center min-h-screen bg-[#0f172a] text-white p-4">
-        <motion.div 
-          initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
-          className="p-10 bg-slate-800/50 backdrop-blur-xl border border-slate-700 rounded-3xl shadow-2xl w-full max-w-md"
-        >
-          <div className="flex justify-center mb-6">
-            <div className="p-4 bg-blue-600 rounded-2xl shadow-lg shadow-blue-500/20">
-              <BrainCircuit size={40} />
+      <div className="relative min-h-screen overflow-hidden bg-[#05060f] text-white">
+        <Scene3D risk={null} thinking={false} />
+        <div className="relative z-10 flex min-h-screen items-center justify-center p-4">
+          <motion.div initial={{ opacity: 0, y: 30, rotateX: 12 }} animate={{ opacity: 1, y: 0, rotateX: 0 }} transition={{ duration: 0.8 }} style={{ perspective: 1000 }}>
+            <div className={`${glass} w-full max-w-md rounded-3xl p-10`}>
+              <div className="mb-6 flex justify-center">
+                <motion.div animate={{ y: [0, -6, 0] }} transition={{ repeat: Infinity, duration: 3.5, ease: "easeInOut" }} className="rounded-2xl bg-gradient-to-br from-indigo-500 to-fuchsia-500 p-4 shadow-lg shadow-indigo-500/40">
+                  <BrainCircuit size={40} />
+                </motion.div>
+              </div>
+              <h1 className="bg-gradient-to-r from-white via-indigo-200 to-fuchsia-300 bg-clip-text text-center text-4xl font-black tracking-tight text-transparent">StrategyEngine</h1>
+              <p className="mb-8 mt-2 text-center text-sm text-slate-400">Simulate the outcome before you make the call.</p>
+              <form onSubmit={handleLogin} className="space-y-4">
+                <input
+                  type="text" placeholder="Enter a username" required value={nameInput}
+                  onChange={(e) => setNameInput(e.target.value)}
+                  className="w-full rounded-xl border border-white/10 bg-black/30 p-4 text-white outline-none transition-all placeholder:text-slate-500 focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/40"
+                />
+                <button className="w-full rounded-xl bg-gradient-to-r from-indigo-500 to-fuchsia-500 py-4 font-bold shadow-lg shadow-indigo-600/30 transition-all hover:brightness-110 active:scale-[0.98]">
+                  Access Dashboard
+                </button>
+              </form>
             </div>
-          </div>
-          <h1 className="text-3xl font-bold text-center mb-2">StrategyEngine</h1>
-          <p className="text-slate-400 text-center text-sm mb-8">AI-Powered Risk & Outcome Simulation</p>
-          <form onSubmit={handleLogin} className="space-y-4">
-            <input 
-              type="text" placeholder="Enter Username" 
-              className="w-full p-4 rounded-xl bg-slate-900/50 border border-slate-700 focus:ring-2 focus:ring-blue-500 outline-none transition-all text-white"
-              value={emailInput} onChange={(e) => setEmailInput(e.target.value)} required
-            />
-            <button className="w-full py-4 bg-blue-600 hover:bg-blue-500 rounded-xl font-bold transition-all shadow-lg shadow-blue-600/20">
-              Access Dashboard
-            </button>
-          </form>
-        </motion.div>
+          </motion.div>
+        </div>
       </div>
     );
   }
 
-  // 6. Render Dashboard UI
+  // ---------- Dashboard ----------
   return (
-    <div className="min-h-screen bg-[#f8fafc] text-slate-900 pb-20">
-      <nav className="sticky top-0 z-10 bg-white/80 backdrop-blur-md border-b border-slate-200">
-        <div className="max-w-6xl mx-auto px-6 py-4 flex justify-between items-center">
+    <div className="relative min-h-screen overflow-x-hidden bg-[#05060f] pb-20 text-slate-100">
+      <Scene3D risk={sceneRisk} thinking={loading} />
+
+      <nav className="sticky top-0 z-20 border-b border-white/10 bg-[#05060f]/60 backdrop-blur-xl">
+        <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
           <div className="flex items-center gap-2">
-            <BrainCircuit className="text-blue-600" />
-            <span className="font-black text-xl tracking-tight">StrategyEngine</span>
+            <BrainCircuit className="text-indigo-400" />
+            <span className="text-xl font-black tracking-tight">StrategyEngine</span>
           </div>
           <div className="flex items-center gap-4">
-            <span className="hidden md:block text-sm font-medium text-slate-500">{user}</span>
-            <button onClick={logout} className="p-2 hover:bg-red-50 text-red-500 rounded-full transition-colors">
+            <span className="hidden text-sm font-medium text-slate-400 md:block">{user}</span>
+            <button onClick={logout} aria-label="Log out" className="rounded-full p-2 text-rose-400 transition-colors hover:bg-rose-500/10">
               <LogOut size={20} />
             </button>
           </div>
         </div>
       </nav>
 
-      <main className="max-w-6xl mx-auto px-6 mt-10 grid grid-cols-1 lg:grid-cols-3 gap-10">
-        <div className="lg:col-span-2 space-y-8">
-          <section className="bg-white p-8 rounded-[2rem] shadow-sm border border-slate-200">
-            <h2 className="text-lg font-bold mb-4 flex items-center gap-2">
-              <span className="p-1.5 bg-blue-100 text-blue-600 rounded-lg text-sm">1</span>
-              Define Your Scenario
+      <main className="relative z-10 mx-auto mt-10 grid max-w-6xl grid-cols-1 gap-10 px-6 lg:grid-cols-3">
+        <div className="space-y-8 lg:col-span-2">
+          {/* Input */}
+          <motion.section initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} className={`${glass} rounded-[2rem] p-8`}>
+            <h2 className="mb-4 flex items-center gap-2 text-lg font-bold">
+              <span className="rounded-lg bg-indigo-500/20 p-1.5 text-indigo-300"><Target size={16} /></span>
+              Define your scenario
             </h2>
             <textarea
-              className="w-full p-5 bg-slate-50 border border-slate-200 rounded-2xl h-32 focus:ring-2 focus:ring-blue-500 outline-none transition-all text-lg"
-              placeholder="Example: Should I invest $5k in Bitcoin?"
-              value={prompt} onChange={(e) => setPrompt(e.target.value)}
+              className="h-32 w-full rounded-2xl border border-white/10 bg-black/30 p-5 text-lg outline-none transition-all placeholder:text-slate-500 focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/40"
+              placeholder="Be specific — e.g. I'm 24, have $8k saved, and want to quit my job to freelance full time."
+              value={prompt} maxLength={2000}
+              onChange={(e) => setPrompt(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) analyzeDecision(); }}
             />
+            <div className="mt-1 text-right text-xs text-slate-500">{prompt.length}/2000 · Ctrl+Enter to run</div>
             <button
-              onClick={analyzeDecision} disabled={loading || !prompt}
-              className="w-full mt-4 py-5 bg-slate-900 text-white rounded-2xl font-bold text-lg hover:bg-slate-800 disabled:opacity-50 transition-all shadow-xl shadow-slate-900/10"
+              onClick={analyzeDecision} disabled={loading || prompt.trim().length < 5}
+              className="relative mt-3 w-full overflow-hidden rounded-2xl bg-gradient-to-r from-indigo-500 via-violet-500 to-fuchsia-500 py-5 text-lg font-bold shadow-xl shadow-indigo-600/30 transition-all hover:brightness-110 active:scale-[0.99] disabled:opacity-40"
             >
-              {loading ? "Crunching Data..." : "Run AI Simulation"}
+              {loading && <span className="absolute inset-0 animate-pulse bg-white/10" />}
+              <span className="relative flex items-center justify-center gap-2">
+                {loading ? <><Zap className="animate-pulse" size={20} /> Simulating outcomes…</> : <><Sparkles size={20} /> Run AI simulation</>}
+              </span>
             </button>
-          </section>
+            <AnimatePresence>
+              {error && (
+                <motion.p initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} role="alert"
+                  className="mt-4 flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-300">
+                  <AlertCircle size={16} /> {error}
+                </motion.p>
+              )}
+            </AnimatePresence>
+          </motion.section>
 
-          <AnimatePresence>
+          {/* Result */}
+          <AnimatePresence mode="wait">
             {result && (
-              <motion.section 
-                initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }}
-                className="bg-white p-8 rounded-[2rem] shadow-xl border border-blue-100 relative overflow-hidden"
+              <motion.section
+                key={askedPrompt + result.risk_percentage}
+                initial={{ opacity: 0, y: 40, rotateX: -10 }} animate={{ opacity: 1, y: 0, rotateX: 0 }} exit={{ opacity: 0 }}
+                transition={{ type: "spring", stiffness: 90, damping: 16 }}
+                style={{ perspective: 1200 }}
               >
-                <div className="absolute top-0 left-0 w-2 h-full bg-blue-600" />
-                <div className="flex justify-between items-start mb-8">
-                  <div>
-                    <h2 className="text-2xl font-black">Simulation Results</h2>
-                    <p className="text-slate-500">Professional Risk Audit</p>
+                <div className={`${glass} relative overflow-hidden rounded-[2rem] p-8`}>
+                  <div className="absolute left-0 top-0 h-full w-1.5" style={{ background: riskTone(result.risk_percentage).hex }} />
+
+                  <div className="mb-6 flex items-start justify-between gap-4">
+                    <div>
+                      <h2 className="text-2xl font-black">Simulation results</h2>
+                      <p className="line-clamp-2 text-sm text-slate-400">{askedPrompt}</p>
+                    </div>
+                    <button onClick={copyToClipboard} aria-label="Copy report" className="rounded-xl bg-white/5 p-3 text-slate-300 transition-colors hover:bg-white/10">
+                      {copied ? <Check size={20} className="text-emerald-400" /> : <Share2 size={20} />}
+                    </button>
                   </div>
-                  <button onClick={copyToClipboard} className="p-3 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors text-slate-600">
-                    <Share2 size={20} />
-                  </button>
-                </div>
 
-                <div className="mb-10">
-                    <div className="flex justify-between mb-2 items-end">
-                        <span className="text-sm font-bold uppercase tracking-wider text-slate-400">Risk Factor</span>
-                        <span className={`text-4xl font-black ${result.risk_percentage > 60 ? 'text-red-500' : 'text-emerald-500'}`}>
-                            {result.risk_percentage}%
-                        </span>
+                  <div className="mb-8 grid grid-cols-1 items-center gap-8 md:grid-cols-[auto_1fr]">
+                    <RiskGauge value={result.risk_percentage} />
+                    <div>
+                      {result.verdict && <p className={`text-2xl font-black ${riskTone(result.risk_percentage).text}`}>{result.verdict}</p>}
+                      {result.summary && <p className="mt-2 text-slate-300">{result.summary}</p>}
+                      {typeof result.confidence === "number" && (
+                        <p className="mt-3 text-xs uppercase tracking-widest text-slate-500">AI confidence · {result.confidence}%</p>
+                      )}
+                      {result.risk_factors && result.risk_factors.length > 0 && (
+                        <div className="mt-5 space-y-2">
+                          {result.risk_factors.map((f, i) => (
+                            <div key={f.name}>
+                              <div className="mb-1 flex justify-between text-xs text-slate-400"><span>{f.name}</span><span>{f.impact}</span></div>
+                              <div className="h-1.5 overflow-hidden rounded-full bg-white/10">
+                                <motion.div className="h-full rounded-full" style={{ background: riskTone(f.impact).hex }}
+                                  initial={{ width: 0 }} animate={{ width: `${f.impact}%` }} transition={{ duration: 0.9, delay: 0.3 + i * 0.1 }} />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                    <div className="w-full bg-slate-100 h-4 rounded-full overflow-hidden">
-                        <motion.div 
-                          initial={{ width: 0 }} animate={{ width: `${result.risk_percentage}%` }}
-                          className={`h-full rounded-full ${result.risk_percentage > 60 ? 'bg-red-500' : 'bg-emerald-500'}`}
-                        />
-                    </div>
-                </div>
+                  </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
-                  <ResultCard title="Worst Case" text={result.worst_case} type="error" />
-                  <ResultCard title="Likely Case" text={result.likely_case} type="warning" />
-                  <ResultCard title="Healthy Outcome" text={result.healthy_outcome} type="success" />
-                </div>
+                  <div className="mb-8 grid grid-cols-1 gap-6 md:grid-cols-3">
+                    <ResultCard title="Worst case" text={result.worst_case} type="error" delay={0.1} />
+                    <ResultCard title="Likely case" text={result.likely_case} type="warning" delay={0.2} />
+                    <ResultCard title="Healthy outcome" text={result.healthy_outcome} type="success" delay={0.3} />
+                  </div>
 
-                <div className="bg-slate-50 p-6 rounded-2xl">
-                  <h4 className="font-bold mb-4 flex items-center gap-2">
-                    <AlertTriangle size={18} className="text-amber-500" />
-                    Strategic Recommendations
-                  </h4>
-                  <ul className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {result.suggestions.map((s, i) => (
-                      <li key={i} className="flex items-start gap-2 text-sm text-slate-600 text-left">
-                        <span className="min-w-[6px] h-[6px] rounded-full bg-blue-500 mt-2" />
-                        {s}
-                      </li>
-                    ))}
-                  </ul>
+                  <div className="rounded-2xl border border-white/10 bg-black/20 p-6">
+                    <h4 className="mb-4 flex items-center gap-2 font-bold"><Zap size={18} className="text-amber-300" /> Strategic recommendations</h4>
+                    <ol className="space-y-3">
+                      {result.suggestions.map((s, i) => (
+                        <motion.li key={i} initial={{ opacity: 0, x: -16 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.5 + i * 0.1 }}
+                          className="flex items-start gap-3 text-left text-sm text-slate-300">
+                          <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-indigo-500/30 text-[11px] font-bold text-indigo-200">{i + 1}</span>
+                          {s}
+                        </motion.li>
+                      ))}
+                    </ol>
+                  </div>
                 </div>
               </motion.section>
             )}
           </AnimatePresence>
         </div>
 
-        <div className="space-y-6">
-            <div className="bg-white p-6 rounded-[2rem] shadow-sm border border-slate-200 h-fit">
-                <h3 className="font-bold flex items-center gap-2 mb-6 text-left">
-                    <History size={18} className="text-blue-600" />
-                    Audit Trail
-                </h3>
-                <div className="space-y-3">
-                    {history.length === 0 && <p className="text-slate-400 text-sm italic">No history.</p>}
-                    {history.map((h) => (
-                        <div key={h.id} className="group p-4 bg-slate-50 border border-slate-100 rounded-2xl hover:border-blue-200 transition-all text-left">
-                            <div className="flex justify-between items-start mb-1">
-                                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${h.risk_percentage > 60 ? 'bg-red-100 text-red-600' : 'bg-emerald-100 text-emerald-600'}`}>
-                                    {h.risk_percentage}% RISK
-                                </span>
-                                <button onClick={() => deleteItem(h.id)} className="opacity-0 group-hover:opacity-100 text-slate-300 hover:text-red-500 transition-all">
-                                    <Trash2 size={14} />
-                                </button>
-                            </div>
-                            <p className="text-xs font-bold text-slate-700 line-clamp-2">{h.prompt}</p>
-                            <p className="text-[10px] text-slate-400 mt-2">{new Date(h.timestamp).toLocaleDateString()}</p>
-                        </div>
-                    ))}
-                </div>
+        {/* History */}
+        <aside>
+          <div className={`${glass} h-fit rounded-[2rem] p-6`}>
+            <h3 className="mb-6 flex items-center gap-2 text-left font-bold"><History size={18} className="text-indigo-400" /> Audit trail</h3>
+            <div className="max-h-[70vh] space-y-3 overflow-y-auto pr-1">
+              {history.length === 0 && <p className="text-sm italic text-slate-500">No history yet.</p>}
+              {history.map((h) => {
+                const tone = riskTone(h.risk_percentage);
+                return (
+                  <div key={h.id} onClick={() => openHistory(h)} role="button" tabIndex={0}
+                    onKeyDown={(e) => { if (e.key === "Enter") openHistory(h); }}
+                    className="group cursor-pointer rounded-2xl border border-white/10 bg-white/[0.03] p-4 text-left transition-all hover:-translate-y-0.5 hover:border-indigo-400/50 hover:bg-white/[0.06]">
+                    <div className="mb-1 flex items-start justify-between">
+                      <span className={`text-[10px] font-bold ${tone.text}`}>{h.risk_percentage}% RISK</span>
+                      <button onClick={(e) => { e.stopPropagation(); deleteItem(h.id); }} aria-label="Remove from view"
+                        className="text-slate-600 opacity-0 transition-all hover:text-rose-400 group-hover:opacity-100">
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                    <p className="line-clamp-2 text-xs font-bold text-slate-200">{h.prompt}</p>
+                    <p className="mt-2 text-[10px] text-slate-500">{new Date(h.timestamp).toLocaleDateString()}</p>
+                  </div>
+                );
+              })}
             </div>
-        </div>
+          </div>
+        </aside>
       </main>
     </div>
   );
 }
 
-function ResultCard({ title, text, type }: { title: string, text: string, type: 'error' | 'warning' | 'success' }) {
-    const colors = {
-        error: "bg-red-50 border-red-100 text-red-700",
-        warning: "bg-amber-50 border-amber-100 text-amber-700",
-        success: "bg-emerald-50 border-emerald-100 text-emerald-700"
+// Animated circular gauge: the ring draws itself and the number counts up.
+function RiskGauge({ value }: { value: number }) {
+  const tone = riskTone(value);
+  const R = 70;
+  const C = 2 * Math.PI * R;
+  const [shown, setShown] = useState(0);
+
+  useEffect(() => {
+    let raf = 0;
+    const start = performance.now();
+    const tick = (now: number) => {
+      const p = Math.min(1, (now - start) / 1200);
+      setShown(Math.round(value * (1 - Math.pow(1 - p, 3)))); // ease-out
+      if (p < 1) raf = requestAnimationFrame(tick);
     };
-    return (
-        <div className={`p-5 rounded-2xl border ${colors[type]} transition-all hover:shadow-md text-left`}>
-            <p className="text-[10px] font-black uppercase tracking-widest mb-1 opacity-70">{title}</p>
-            <p className="text-xs leading-relaxed font-medium">{text}</p>
-        </div>
-    );
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [value]);
+
+  return (
+    <div className="relative mx-auto h-44 w-44">
+      <svg viewBox="0 0 180 180" className="h-full w-full -rotate-90" style={{ filter: `drop-shadow(0 0 12px ${tone.hex}66)` }}>
+        <circle cx="90" cy="90" r={R} fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="12" />
+        <motion.circle cx="90" cy="90" r={R} fill="none" stroke={tone.hex} strokeWidth="12" strokeLinecap="round"
+          strokeDasharray={C} initial={{ strokeDashoffset: C }} animate={{ strokeDashoffset: C * (1 - value / 100) }} transition={{ duration: 1.2, ease: "easeOut" }} />
+      </svg>
+      <div className="absolute inset-0 flex flex-col items-center justify-center">
+        <span className={`text-5xl font-black ${tone.text}`}>{shown}%</span>
+        <span className="text-[10px] uppercase tracking-widest text-slate-500">{tone.label}</span>
+      </div>
+    </div>
+  );
+}
+
+function ResultCard({ title, text, type, delay }: { title: string; text: string; type: "error" | "warning" | "success"; delay: number }) {
+  const colors = {
+    error: "border-rose-500/30 bg-rose-500/[0.07] text-rose-200",
+    warning: "border-amber-400/30 bg-amber-400/[0.07] text-amber-100",
+    success: "border-emerald-400/30 bg-emerald-400/[0.07] text-emerald-100",
+  };
+  return (
+    <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay }}>
+      <TiltCard className={`h-full rounded-2xl border p-5 text-left ${colors[type]}`}>
+        <p className="mb-2 text-[10px] font-black uppercase tracking-widest opacity-70" style={{ transform: "translateZ(20px)" }}>{title}</p>
+        <p className="text-xs font-medium leading-relaxed" style={{ transform: "translateZ(10px)" }}>{text}</p>
+      </TiltCard>
+    </motion.div>
+  );
 }
